@@ -1,0 +1,15 @@
+--- a/src/nvidia/src/kernel/rmapi/mapping_list.c
++++ b/src/nvidia/src/kernel/rmapi/mapping_list.c
+@@ -265,7 +265,11 @@ intermapRegisterDmaMapping
+                   "Failed to insert new mapping node for range 0x%llX-0x%llX!\n",
+                   pNode->keyStart, pNode->keyEnd);
+         DBG_BREAKPOINT();
+-        btreeUnlink(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
++        // Only undo the DevMemoryTable insert made above for this object's
++        // first mapping. If it still has other mappings, it must stay in the
++        // table (NVIDIA/open-gpu-kernel-modules#1540).
++        if (pVirtualMemory->pDmaMappingList == NULL)
++            btreeUnlink(&pVirtualMemory->devMemoryTableNode, &pDevice->DevMemoryTable);
+         portMemFree(pNode);
+         return rmStatus;
+     }

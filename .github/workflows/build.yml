@@ -1,11 +1,8 @@
 ---
-name: Build container image
+name: Build patched image
 on:
-  pull_request:
-    branches:
-      - main
   schedule:
-    - cron: '05 10 * * *'  # 10:05am UTC everyday
+    - cron: '17 6 * * 2'  # weekly, Tuesday 06:17 UTC
   push:
     branches:
       - main
@@ -15,9 +12,10 @@ on:
 
 env:
   IMAGE_REGISTRY: "ghcr.io/${{ github.repository_owner }}"  # do not edit
+  BASE_REF: "ghcr.io/ublue-os/bazzite-deck-nvidia:stable"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}-${{ inputs.brand_name}}-${{ inputs.stream_name }}
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -29,6 +27,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
+      issues: write
 
     steps:
       # These stage versions are pinned by https://github.com/renovatebot/renovate
@@ -46,51 +45,61 @@ jobs:
         run: |
           just check
 
+      - name: Resolve base image
+        id: base
+        run: |
+          set -euo pipefail
+          inspect="$(skopeo inspect "docker://${BASE_REF}")"
+          digest="$(jq -r .Digest <<< "${inspect}")"
+          version="$(jq -r '.Labels["org.opencontainers.image.version"]' <<< "${inspect}")"
+          echo "BASE_IMAGE=${BASE_REF%:*}@${digest}" >> "${GITHUB_ENV}"
+          echo "BASE_VERSION=${version}" >> "${GITHUB_ENV}"
+          echo "Base: ${BASE_REF} = ${digest} (version ${version})" | tee -a "${GITHUB_STEP_SUMMARY}"
+
       - name: Image Name
         id: image-name
         run: |
           IMAGE_NAME=$(just image_name)
-
-          echo "IMAGE_NAME=${IMAGE_NAME}" >> $GITHUB_ENV
+          echo "IMAGE_NAME=${IMAGE_NAME,,}" >> $GITHUB_ENV
+          echo "IMAGE_REGISTRY=${IMAGE_REGISTRY,,}" >> ${GITHUB_ENV}
 
       - name: Default Tag
         id: gen-default-tag
         run: |
           DEFAULT_TAG=$(just generate-default-tag)
-
           echo "DEFAULT_TAG=${DEFAULT_TAG}" >> $GITHUB_ENV
 
-      - name: Prepare environment
-        run: |
-          # Lowercase the image uri https://github.com/macbre/push-to-ghcr/issues/12
-          echo "IMAGE_REGISTRY=${IMAGE_REGISTRY,,}" >> ${GITHUB_ENV}
-          echo "IMAGE_NAME=${IMAGE_NAME,,}" >> ${GITHUB_ENV}
-
-      # This actually builds the container image
+      # Builds the modules (build_files/build-modules.sh) and the image.
+      # Fails if the fix no longer applies or is already in NVIDIA's source.
       - name: Build Image
         id: build-image
         run: |
-          just build \
-            ${IMAGE_NAME} \
-            ${DEFAULT_TAG}
+          set -o pipefail
+          just build ${IMAGE_NAME} ${DEFAULT_TAG} 2>&1 | tee /tmp/build.log
+
+      - name: Record build info
+        run: |
+          set -euo pipefail
+          podman run --rm --entrypoint cat "${IMAGE_NAME}:${DEFAULT_TAG}" \
+            /usr/share/bazzite-nvidia-dmafix/build-info.env | tee /tmp/build-info.env
+          {
+            echo '### Build info'
+            echo '```'
+            cat /tmp/build-info.env
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       # https://github.com/coreos/chunkah for more info
       - name: Rechunk with Chunkah
         id: rechunk
         run: |
-          just rechunk \
-            ${IMAGE_NAME} \
-            ${DEFAULT_TAG}
+          just rechunk ${IMAGE_NAME} ${DEFAULT_TAG}
 
       - name: Generate Build Tags
         id: gen-build-tags
         run: |
-          alias_tags="$(just generate-build-tags \
-                        ${IMAGE_NAME} \
-                        ${DEFAULT_TAG})"
-
-          echo "Tags for this Action..."
-          echo "${alias_tags}"
+          alias_tags="$(just generate-build-tags ${IMAGE_NAME} ${DEFAULT_TAG}) ${DEFAULT_TAG}-${BASE_VERSION}"
+          echo "Tags: ${alias_tags}"
           echo "alias_tags=${alias_tags}" >> $GITHUB_OUTPUT
 
       - name: Tag Image
@@ -98,23 +107,18 @@ jobs:
         env:
           ALIAS_TAGS: ${{ steps.gen-build-tags.outputs.alias_tags }}
         run: |
-          just tag-images \
-            "${IMAGE_NAME}" \
-            "${DEFAULT_TAG}" \
-            "${ALIAS_TAGS}"
+          just tag-images "${IMAGE_NAME}" "${DEFAULT_TAG}" "${ALIAS_TAGS}"
 
-      # These `if` statements are so that pull requests for your custom images do not make it publish any packages under your name without you knowing
-      # They also check if the runner is on the default branch so that things like the merge queue (if you enable it), are going to work
       - name: Login to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push To GHCR
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         id: push-image
         env:
           ALIAS_TAGS: ${{ steps.gen-build-tags.outputs.alias_tags }}
@@ -123,32 +127,28 @@ jobs:
           for tag in ${ALIAS_TAGS}; do
             podman push --digestfile=/tmp/digestfile ${IMAGE_NAME}:${tag} ${IMAGE_REGISTRY}/${IMAGE_NAME}:${tag}
           done
-
           digest=$(< /tmp/digestfile)
-
           echo "digest=${digest}" >> $GITHUB_OUTPUT
+          echo "Pushed ${IMAGE_REGISTRY}/${IMAGE_NAME}@${digest} (tags: ${ALIAS_TAGS})" >> "${GITHUB_STEP_SUMMARY}"
 
-      # This section is optional and only needs to be enabled if you plan on distributing
-      # your project for others to consume. You will need to create a public and private key
-      # using Cosign and save the private key as a repository secret in Github for this workflow
-      # to consume. For more details, review the image signing section of the README.
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        with:
-          # be careful when upgrading major versions
-          cosign-release: 'v3.1.5'
-
-      - name: Sign container image
-        id: sign-image
-        if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      # Loud failure: open (or comment on) an issue so it shows up in
+      # notifications/email, with the reason taken from the build log.
+      - name: Report failure as an issue
+        if: failure() && github.event_name != 'pull_request'
         env:
-          COSIGN_EXPERIMENTAL: false
-          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
-          DIGEST: ${{ steps.push-image.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          # https://github.com/containers/container-libs/issues/388
-          # https://github.com/coreos/rpm-ostree/issues/5509
-          # use old bundle format, so we can use newer cosign 3.X.X instead of 2.X.X
-          cosign sign -y --new-bundle-format=false --use-signing-config=false --key env://COSIGN_PRIVATE_KEY ${IMAGE_REGISTRY}/${IMAGE_NAME}@${DIGEST}
-
+          reason="$(grep -h '::error' /tmp/build.log 2>/dev/null | sed 's/.*::error[^:]*:://' | tail -3)"
+          [ -n "${reason}" ] || reason="See the run log."
+          title="Patched image build failed"
+          if grep -q 'NO LONGER APPLIES\|ALREADY IN NVIDIA' <<< "${reason}"; then
+            title="NVIDIA changed mapping_list.c: the #1540 patch no longer applies"
+          fi
+          body="$(printf 'Run: %s\nBase: %s\n\n```\n%s\n```\n' "${RUN_URL}" "${BASE_IMAGE:-?}" "${reason}")"
+          existing="$(gh issue list -R "${GITHUB_REPOSITORY}" --state open --search "in:title \"${title}\"" --json number -q '.[0].number')"
+          if [ -n "${existing}" ]; then
+            gh issue comment "${existing}" -R "${GITHUB_REPOSITORY}" --body "${body}"
+          else
+            gh issue create -R "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+          fi
