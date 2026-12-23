@@ -64,7 +64,7 @@ endgroup
 # ---------------------------------------------------------------------------
 group "Build tools (builder stage only)"
 dnf5 -y install --setopt=install_weak_deps=False \
-    gcc make binutils elfutils-libelf-devel patch git-core xz curl
+    gcc gcc-c++ make binutils elfutils-libelf-devel patch git-core xz curl
 KSRC="/usr/src/kernels/${KVER}"
 if [[ ! -f "${KSRC}/Makefile" ]]; then
     log "kernel-devel is not in the base image; installing kernel-devel-${KVER}"
@@ -163,7 +163,11 @@ endgroup
 # ---------------------------------------------------------------------------
 group "Compile for ${KVER}"
 make -C "${SRC}" -j"$(nproc)" modules SYSSRC="${KSRC}" SYSOUT="${KSRC}" KERNEL_UNAME="${KVER}" \
-    > "${WORK}/make.log" 2>&1 || { tail -100 "${WORK}/make.log"; die "module build failed"; }
+    > "${WORK}/make.log" 2>&1 || {
+        grep -nE -B2 -A6 '(error|Error [0-9]+|\*\*\*)' "${WORK}/make.log" | head -150
+        tail -40 "${WORK}/make.log"
+        die "module build failed"
+    }
 grep -E 'WARNING: modpost|undefined!' "${WORK}/make.log" && die "modpost reported problems"
 tail -5 "${WORK}/make.log"
 endgroup
